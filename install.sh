@@ -766,8 +766,68 @@ wait_healthy() {
   return 1
 }
 
+cert_file() { echo "storage/app/certs/certificates/$(env_get API_HOST).crt"; }
+
+# the certificate exists and covers the API, website and www names now in .env
+cert_ok() {
+  local f h api ui
+  f=$(cert_file); api=$(env_get API_HOST); ui=$(env_get UI_HOST)
+  [[ -s "$f" && -s "${f%.crt}.key" ]] || return 1
+  for h in "$api" "$ui" "www.$ui"; do
+    openssl x509 -in "$f" -noout -checkhost "$h" | grep -q "does match" || return 1
+  done
+}
+
+# settings that follow from API_HOST and UI_HOST
+sync_domains() {
+  local api ui
+  api=$(env_get API_HOST); ui=$(env_get UI_HOST)
+  [[ -n "$api" && -n "$ui" ]] || { error "API_HOST and UI_HOST must be set in .env"; return 1; }
+  env_set APP_URL "https://$api"
+  env_set REVERB_HOST "$api"
+  env_set CERT_DOMAIN "$api,$ui,www.$ui"
+}
+
+# "up -d" (with any extra options), issuing a new certificate first when the domains have changed
+apply() {
+  sync_domains || return 1
+  if cert_ok; then dc up -d "$@"; return; fi
+
+  warn "No certificate for these domains yet: issuing a new one"
+  local host dir old i
+  host=$(env_get API_HOST)
+  dir=storage/app/certs/certificates
+  old="backups/certs-$(date +%Y%m%d-%H%M%S)"
+  dc stop xmpanel_certwatch xmpanel_nginx-proxy
+  # moved away so the API cannot reuse it
+  mkdir -p "$old" && chmod 700 "$old"
+  mv "$dir/$host".* "$old/" 2>/dev/null
+
+  if [[ "$(env_get CERT_MODE)" == http ]]; then
+    dc -f docker-compose.yml -f - up -d --force-recreate xmpanel_api <<'XM_HTTP'
+services:
+  xmpanel_api:
+    ports:
+      - "80:80"
+      - "443:443"
+XM_HTTP
+  else
+    dc up -d --force-recreate xmpanel_api
+  fi
+
+  for i in $(seq 1 30); do cert_ok && break; sleep 10; done
+  if ! cert_ok; then
+    error "No new certificate. Check DNS and 'xmpanel api', then run 'xmpanel restart'"
+    cp -a "$old/." "$dir/" 2>/dev/null
+    dc up -d --force-recreate
+    return 1
+  fi
+  log "New certificate issued"
+  dc up -d --force-recreate
+}
+
 start() {
-  dc up -d
+  apply || return 1
   if wait_healthy; then log "Panel started successfully"; else error "Panel failed to start. Please check the log information"; return 1; fi
 }
 
@@ -776,7 +836,7 @@ stop() {
 }
 
 restart() {
-  dc up -d --force-recreate
+  apply --force-recreate || return 1
   if wait_healthy; then log "Panel restarted successfully. Use 'xmpanel log' to view the operation log"
   else error "Panel may have failed to start. Use 'xmpanel log' to check the log information"; return 1; fi
 }
@@ -841,7 +901,7 @@ config() {
   line
 }
 
-edit() { "${EDITOR:-nano}" .env && dc up -d; }
+edit() { "${EDITOR:-nano}" .env && apply; }
 
 admin() { dc exec xmpanel_api ./XMPanel create-admin; }
 
