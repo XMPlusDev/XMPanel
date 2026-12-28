@@ -97,10 +97,19 @@ write_env() {
   [[ "$ui_host" != "$api_host" ]] || die "the website and the API need two different domains"
   ask email "Email for Let's Encrypt" "$(env_get CERT_EMAIL)"
   [[ "$email" == *@*.* ]] || die "not an email address: $email"
-  old_token=$(env_get CERT_PROVIDER_ENV_CF_DNS_API_TOKEN)
-  ask cf_token "Cloudflare API token (Zone - DNS - Edit), input hidden${old_token:+, Enter keeps it}" "" secret
-  cf_token=${cf_token:-$old_token}
-  [[ -n "$cf_token" ]] || die "the token is needed for the panel's certificate"
+  local mode
+  mode=$(env_get CERT_MODE)
+  ask mode "Certificate check: dns (Cloudflare token) or http (port 80)" "${mode:-dns}"
+  mode=${mode,,}
+  [[ "$mode" == dns || "$mode" == http ]] || die "enter dns or http"
+  if [[ "$mode" == dns ]]; then
+    old_token=$(env_get CERT_PROVIDER_ENV_CF_DNS_API_TOKEN)
+    ask cf_token "Cloudflare API token (Zone - DNS - Edit), input hidden${old_token:+, Enter keeps it}" "" secret
+    cf_token=${cf_token:-$old_token}
+    [[ -n "$cf_token" ]] || die "the token is needed for dns mode"
+  else
+    warn "${ui_host}, www.${ui_host} and ${api_host} must already point here, with port 80 open"
+  fi
   app_port=$(env_get APP_PORT)
   ask app_port "Internal API port" "${app_port:-9000}"
   [[ "$app_port" =~ ^[0-9]+$ ]] || die "not a port: $app_port"
@@ -151,11 +160,13 @@ write_env() {
   env_keep DEBUG_PASSWORD "$(secret 12)"
 
   env_set CERT_ENABLED true
-  env_set CERT_MODE dns
+  env_set CERT_MODE "$mode"
   env_set CERT_DOMAIN "${api_host},${ui_host},www.${ui_host}"
   env_set CERT_EMAIL "$email"
-  env_set CERT_DNS_PROVIDER cloudflare
-  env_set CERT_PROVIDER_ENV_CF_DNS_API_TOKEN "$cf_token"
+  if [[ "$mode" == dns ]]; then
+    env_set CERT_DNS_PROVIDER cloudflare
+    env_set CERT_PROVIDER_ENV_CF_DNS_API_TOKEN "$cf_token"
+  fi
   env_set ACCOUNT_CERTS true
   env_keep REDIS_TLS true
   umask 022
@@ -166,7 +177,7 @@ write_files() {
   local stamp f
   stamp=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$DIR/nginx" "$DIR/storage"
-  for f in docker-compose.yml ecosystem.config.cjs nginx/api.conf nginx/ui.conf nginx/accounts.conf; do
+  for f in docker-compose.yml ecosystem.config.cjs nginx/api.conf nginx/ui.conf nginx/accounts.conf nginx/acme.conf; do
     if [[ -f "$DIR/$f" ]]; then
       mkdir -p "$DIR/backups/$stamp/$(dirname "$f")"
       cp "$DIR/$f" "$DIR/backups/$stamp/$f"
@@ -191,6 +202,7 @@ services:
       - ./nginx/api.conf:/etc/nginx/templates/api.conf.template:ro
       - ./nginx/ui.conf:/etc/nginx/templates/ui.conf.template:ro
       - ./nginx/accounts.conf:/etc/nginx/conf.d/accounts.conf:ro
+      - ./nginx/acme.conf:/etc/nginx/templates/acme.conf.template:ro
       - ./storage/app/certs:/etc/nginx/certs:ro
     depends_on:
       xmpanel_api:
@@ -236,11 +248,11 @@ services:
         condition: service_healthy
     restart: ${RESTART_POLICY:-unless-stopped}
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://127.0.0.1:${APP_PORT}/api/health"]
-      interval: 40s
-      timeout: 20s
-      retries: 5
-      start_period: 20s
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${APP_PORT}/api/health && test -s /app/storage/app/certs/certificates/${API_HOST}.crt && test -s /app/storage/app/certs/certificates/${API_HOST}.key"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 120s
 
   xmpanel_ui:
     container_name: xmpanel_ui
@@ -381,12 +393,6 @@ map $upstream_http_content_security_policy $api_csp {
 }
 
 server {
-    listen 80;
-    server_name ${API_HOST};
-    return 301 https://$host$request_uri;
-}
-
-server {
     listen 443 ssl;
     http2 on;
     server_name ${API_HOST};
@@ -484,12 +490,6 @@ map $upstream_http_x_csp_nonce $ui_script_nonce {
 }
 
 server {
-    listen 80;
-    server_name ${UI_HOST} www.${UI_HOST};
-    return 301 https://${UI_HOST}$request_uri;
-}
-
-server {
     listen 443 ssl;
     http2 on;
     server_name www.${UI_HOST};
@@ -542,6 +542,24 @@ server {
         proxy_buffer_size 16k;
         proxy_buffers 4 16k;
         proxy_busy_buffers_size 32k;
+    }
+}
+XM_EOF
+  cat > "$DIR/nginx/acme.conf" <<'XM_EOF'
+server {
+    listen 80;
+    server_name ${API_HOST} ${UI_HOST} www.${UI_HOST};
+
+    # http mode renewals: nginx holds port 80 by then, so pass the check to the API
+    location ^~ /.well-known/acme-challenge/ {
+        resolver 127.0.0.11 valid=10s;
+        set $acme http://xmpanel_api:80;
+        proxy_pass $acme;
+        proxy_set_header Host $host;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
     }
 }
 XM_EOF
@@ -855,7 +873,7 @@ api()     { logs xmpanel_api; }
 ui()      { logs xmpanel_ui; }
 mariadb_logs() { logs xmpanel_mariadb; }
 redis()   { logs xmpanel_redis; }
-nginx_logs()   { logs nginx-proxy; }
+nginx_logs()   { logs xmpanel_nginx-proxy; }
 
 show_status() {
   state
@@ -934,18 +952,30 @@ start_panel() {
   step "Downloading images"
   docker compose pull
   seed_storage
-  step "Starting the panel (the first start issues the certificate, which takes a few minutes)"
-  docker compose up -d || warn "not everything started yet"
-
   local host waited=0
   host=$(grep -m1 '^API_HOST=' .env | cut -d= -f2)
+  if [[ "$(env_get CERT_MODE)" == http && ! -s "storage/app/certs/certificates/${host}.crt" ]]; then
+    step "Issuing the certificate: the API takes ports 80 and 443, nginx stays off"
+    docker compose stop xmpanel_nginx-proxy >/dev/null 2>&1 || true
+    docker compose -f docker-compose.yml -f - up -d xmpanel_api <<'XM_HTTP'
+services:
+  xmpanel_api:
+    ports:
+      - "80:80"
+      - "443:443"
+XM_HTTP
+  else
+    step "Starting the panel (the first start issues the certificate, which takes a few minutes)"
+    docker compose up -d || warn "not everything started yet"
+  fi
+
   while [[ ! -s "storage/app/certs/certificates/${host}.crt" ]] && (( waited < 300 )); do sleep 10; waited=$((waited + 10)); done
   if [[ ! -s "storage/app/certs/certificates/${host}.crt" ]]; then
     docker compose logs --tail 30 xmpanel_api
-    die "no certificate yet. Check the domain's zone and the Cloudflare token in $DIR/.env, then: xmpanel restart"
+    die "no certificate yet. Check DNS, port 80 (http mode) or the Cloudflare token (dns mode) in $DIR/.env, then run the installer again"
   fi
   docker compose up -d
-  docker compose restart nginx-proxy >/dev/null
+  docker compose restart xmpanel_nginx-proxy >/dev/null
 }
 
 main() {
